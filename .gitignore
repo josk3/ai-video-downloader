@@ -36,8 +36,5 @@ backend/logs/
 # 本地数据库（SQLite）
 backend/data/
 
-# 测试脚本
-backend/test_*.py
-
 # 截图等非代码文件
 *.png

@@ -41,19 +41,26 @@ MOBILE_HEADERS = {
     "Referer": "https://www.douyin.com/",
 }
 
-_URL_PATTERN = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+_URL_PATTERN = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.IGNORECASE)
+
+
+def extract_douyin_url(text: str) -> str:
+    """从链接或分享文案中提取抖音链接"""
+    for match in _URL_PATTERN.finditer(text):
+        candidate = match.group().rstrip(').,;!?，。！？；）')
+        host = urlparse(candidate).hostname
+        if host and (host == "douyin.com" or host.endswith(".douyin.com")
+                     or host == "iesdouyin.com" or host.endswith(".iesdouyin.com")):
+            return candidate
+    raise ValueError("未找到有效的抖音链接")
 
 
 def is_douyin_url(url: str) -> bool:
-    """判断是否为抖音链接"""
-    douyin_domains = [
-        "douyin.com", "iesdouyin.com", "v.douyin.com",
-        "www.douyin.com", "m.douyin.com",
-    ]
+    """判断链接或分享文案是否包含抖音链接"""
     try:
-        host = urlparse(url).netloc.lower()
-        return any(d in host for d in douyin_domains)
-    except Exception:
+        extract_douyin_url(url)
+        return True
+    except ValueError:
         return False
 
 
@@ -107,11 +114,7 @@ class DouyinParser:
         }
 
     def _extract_url(self, text: str) -> str:
-        match = _URL_PATTERN.search(text)
-        if not match:
-            raise ValueError("未找到有效的抖音链接")
-        candidate = match.group(0).strip().strip('"').strip("'")
-        return candidate.rstrip(").,;!?")
+        return extract_douyin_url(text)
 
     def _resolve_redirect(self, share_url: str) -> str:
         """解析短链接重定向"""
@@ -187,27 +190,27 @@ class DouyinParser:
         else:
             share_url = f"https://www.iesdouyin.com/share/video/{video_id}/"
 
-        resp = self.session.get(share_url, headers=MOBILE_HEADERS, timeout=self.timeout)
-        resp.raise_for_status()
-        html = resp.text or ""
+        for attempt in range(self.max_retries):
+            resp = self.session.get(share_url, headers=MOBILE_HEADERS, timeout=self.timeout)
+            resp.raise_for_status()
+            html = resp.text or ""
 
-        if "Please wait..." in html and "wci=" in html and "cs=" in html:
-            html = self._solve_waf_and_retry(html, share_url)
+            if "Please wait..." in html and "wci=" in html and "cs=" in html:
+                html = self._solve_waf_and_retry(html, share_url)
 
-        router_data = self._extract_router_data(html)
-        if not router_data:
-            raise ValueError("无法从分享页提取数据")
-
-        loader_data = router_data.get("loaderData", {})
-        for node in loader_data.values():
-            if not isinstance(node, dict):
-                continue
-            video_info_res = node.get("videoInfoRes", {})
-            if not isinstance(video_info_res, dict):
-                continue
-            item_list = video_info_res.get("item_list", [])
-            if item_list and isinstance(item_list[0], dict):
-                return item_list[0]
+            router_data = self._extract_router_data(html)
+            loader_data = router_data.get("loaderData", {})
+            for node in loader_data.values():
+                if not isinstance(node, dict):
+                    continue
+                video_info_res = node.get("videoInfoRes", {})
+                if not isinstance(video_info_res, dict):
+                    continue
+                item_list = video_info_res.get("item_list", [])
+                if item_list and isinstance(item_list[0], dict):
+                    return item_list[0]
+            if attempt < self.max_retries - 1:
+                time.sleep(1 * (2 ** attempt))
 
         raise ValueError("分享页中未找到视频信息")
 
