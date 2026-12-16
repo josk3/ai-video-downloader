@@ -71,7 +71,7 @@ async def create_checkout_session(req: CreateCheckoutRequest, user: dict = Depen
 
     try:
         session = stripe.checkout.Session.create(
-            payment_method_types=["card"],
+            allowed_payment_method_types=["card"],
             line_items=[
                 {
                     "price": price_id,
@@ -127,21 +127,14 @@ async def stripe_webhook(request: Request):
     except stripe.SignatureVerificationError:
         return JSONResponse(status_code=400, content={"error": "Invalid signature"})
 
-    if event["type"] == "checkout.session.completed":
+    if event["type"] in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
         session = event["data"]["object"]
-
-        if session.get("payment_status") == "paid":
-            payment_intent_id = session.get("payment_intent", "")
-            result = complete_order(session["id"], payment_intent_id)
+        if session["payment_status"] == "paid":
+            result = complete_order(session["id"], session["payment_intent"])
             if result:
                 print(f"[Payment] Order {result['order_no']} completed successfully")
             else:
                 print(f"[Payment] Session {session['id']} already processed or not found")
-
-    elif event["type"] == "checkout.session.async_payment_succeeded":
-        session = event["data"]["object"]
-        payment_intent_id = session.get("payment_intent", "")
-        complete_order(session["id"], payment_intent_id)
 
     return JSONResponse(status_code=200, content={"received": True})
 
