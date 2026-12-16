@@ -23,7 +23,10 @@
         </div>
 
         <!-- 内容区域 -->
-        <div class="p-5 sm:p-6 min-h-[400px] flex-1 overflow-y-auto">
+        <div
+          class="p-5 sm:p-6 min-h-[400px] flex-1 overflow-y-auto"
+          :class="{ 'contain-size': activeTab === 'summary' }"
+        >
           <!-- 加载状态 -->
           <div v-if="loading && !summaryText && activeTab === 'summary'" class="flex flex-col items-center justify-center py-16">
             <div class="w-12 h-12 border-4 border-primary/20 border-t-primary rounded-full animate-spin mb-4"></div>
