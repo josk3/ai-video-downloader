@@ -1,13 +1,13 @@
 <template>
   <div class="bg-white rounded-2xl border border-border shadow-lg overflow-hidden h-full flex flex-col">
         <!-- 标签页导航 -->
-        <div class="flex border-b border-border-light">
+        <div class="flex overflow-x-auto border-b border-border-light">
           <button
             v-for="tab in tabs"
             :key="tab.key"
             @click="activeTab = tab.key"
             :class="[
-              'flex items-center gap-2 px-5 py-3.5 text-sm font-medium transition-all relative cursor-pointer',
+              'flex shrink-0 items-center gap-1 px-3 py-3.5 text-sm font-medium transition-all relative cursor-pointer',
               activeTab === tab.key
                 ? 'text-primary'
                 : 'text-text-secondary hover:text-text-primary'
@@ -73,7 +73,7 @@
                 <div class="text-sm text-text-secondary">
                   共 {{ subtitleData.segments.length }} 条字幕
                   <span v-if="subtitleData.language" class="ml-2 px-2 py-0.5 bg-primary-light text-primary rounded-full text-xs">
-                    {{ subtitleData.subtitle_type === 'transcribed' ? '本地转录' : subtitleData.subtitle_type === 'manual' ? '人工字幕' : '自动字幕' }} · {{ subtitleData.language }}
+                    {{ subtitleSource }} · {{ subtitleData.language }}
                   </span>
                 </div>
                 <div class="flex items-center gap-3">
@@ -215,6 +215,23 @@
           </div>
 
           <!-- AI 问答 Tab -->
+          <div v-if="activeTab === 'report'" class="space-y-3 text-sm">
+            <p v-if="!reportText" class="py-8 text-center text-text-muted" role="status">
+              {{ loading ? '等待可用字幕…' : '没有可用字幕，无法生成报告。' }}
+            </p>
+            <template v-else>
+              <p class="text-text-muted">仅使用当前字幕，在浏览器内生成，不消耗摘要额度。</p>
+              <div class="flex flex-wrap items-end gap-2">
+                <label class="flex min-w-0 flex-1 flex-col gap-1">
+                  关键词（可选）
+                  <input v-model="reportKeyword" maxlength="80" type="text" placeholder="输入字幕中的词或短语" class="w-full rounded-lg border border-border bg-bg-section p-2" />
+                </label>
+                <button type="button" @click="downloadReport" class="rounded-lg bg-primary px-3 py-2 text-white">下载 TXT</button>
+              </div>
+              <div class="max-h-[400px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border-light p-3">{{ reportText }}</div>
+            </template>
+          </div>
+
           <div v-show="activeTab === 'qa'">
             <div class="space-y-4">
               <!-- 对话列表 -->
@@ -296,8 +313,9 @@
 </template>
 
 <script setup>
-import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { marked } from 'marked'
+import { buildSubtitleReport, reportCues } from '../api/subtitleReport.mjs'
 import { Transformer } from 'markmap-lib'
 import { Markmap } from 'markmap-view'
 import { summarizeVideo, summarizeUpload, chatWithVideo } from '../api/summarize.js'
@@ -314,6 +332,7 @@ const tabs = [
   { key: 'subtitle', label: '字幕文本', icon: '📄' },
   { key: 'mindmap', label: '思维导图', icon: '🧠' },
   { key: 'qa', label: 'AI 问答', icon: '💬' },
+  { key: 'report', label: '字幕报告', icon: '📋' },
 ]
 
 const activeTab = ref('summary')
@@ -322,6 +341,23 @@ const loadingMessage = ref('正在提取视频字幕...')
 
 const summaryText = ref('')
 const subtitleData = ref({ segments: [], has_subtitle: false })
+const subtitleSource = computed(() => ({
+  transcribed: '本地转录', manual: '人工字幕', auto: '自动字幕',
+})[subtitleData.value.subtitle_type] || '平台字幕')
+const reportKeyword = ref('')
+const currentReportCues = computed(() => reportCues(subtitleData.value.segments))
+const reportText = computed(() => buildSubtitleReport(currentReportCues.value, {
+  title: props.videoTitle,
+  source: [subtitleSource.value, subtitleData.value.language].filter(Boolean).join(' · '),
+  keyword: reportKeyword.value,
+  formatTime,
+}))
+
+function downloadReport() {
+  if (!reportText.value) return
+  triggerDownload(new Blob([reportText.value], { type: 'text/plain;charset=utf-8' }), `${getSafeFilename()} - 字幕报告.txt`)
+}
+
 const subtitleExpanded = ref(false)
 const mindmapMarkdown = ref('')
 const mindmapSvg = ref(null)
@@ -690,6 +726,7 @@ async function startSummarize(file, retry = false) {
   summaryTaskMessage.value = ''
   summaryRetryable.value = false
   subtitleData.value = { segments: [], has_subtitle: false }
+  reportKeyword.value = ''
   chatMessages.value = []
   loading.value = true
   summaryText.value = ''
