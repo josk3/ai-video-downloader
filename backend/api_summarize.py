@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterable
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -62,11 +63,31 @@ def _get_extractor():
     return _get_extractor._instance
 
 
+def _get_graphs():
+    """延迟初始化 LangGraph 图和模型。"""
+    from ai_graphs import build_chat_graph, build_summary_graph
+
+    if not hasattr(_get_graphs, "_instances"):
+        summarizer = _get_summarizer()
+        _get_graphs._instances = (
+            build_summary_graph(summarizer),
+            build_chat_graph(summarizer),
+        )
+    return _get_graphs._instances
+
+
+async def _stream_graph(graph, inputs):
+    """把 LangGraph custom 事件转换成现有 SSE 需要的事件。"""
+    async for mode, chunk in graph.astream(inputs, stream_mode=["custom"]):
+        if mode == "custom" and chunk.get("event"):
+            yield chunk
+
+
 @router.post("/summarize", response_class=EventSourceResponse)
 async def summarize_video(req: SummarizeRequest, user: dict | None = Depends(get_optional_user)) -> AsyncIterable[ServerSentEvent]:
     """
     AI 视频总结（SSE 流式）
-    事件类型: subtitle / summary / mindmap / done / error / quota
+    事件类型: subtitle / summary / mindmap / video_index（可选） / done / error / quota
     """
     allowed, remaining, message = _check_summary_permission(user)
     if not allowed:
@@ -95,19 +116,15 @@ async def summarize_video(req: SummarizeRequest, user: dict | None = Depends(get
             )
             return
 
-        full_text = subtitle_data["full_text"]
-        summarizer = _get_summarizer()
-
-        for token in summarizer.summarize_stream(full_text, req.language):
-            yield ServerSentEvent(raw_data=json.dumps(token, ensure_ascii=False), event="summary")
-
-        mindmap_md = await loop.run_in_executor(
-            None, summarizer.generate_mindmap, full_text, req.language
-        )
-        yield ServerSentEvent(
-            raw_data=json.dumps({"markdown": mindmap_md}, ensure_ascii=False),
-            event="mindmap",
-        )
+        inputs = {"subtitle_text": subtitle_data["full_text"], "language": req.language}
+        if os.getenv("VIDEO_INDEX_ENABLED") == "1":
+            inputs["index_input"] = (user["id"], req.url, subtitle_data)
+        summary_graph, _ = _get_graphs()
+        async for event in _stream_graph(summary_graph, inputs):
+            yield ServerSentEvent(
+                raw_data=json.dumps(event["data"], ensure_ascii=False),
+                event=event["event"],
+            )
 
         quota_info = {"remaining": remaining, "limit": FREE_DAILY_SUMMARY_LIMIT}
         yield ServerSentEvent(
@@ -144,9 +161,15 @@ async def chat_with_video(req: ChatRequest, user: dict | None = Depends(get_opti
         else:
             subtitle_text = req.subtitle_text
 
-        summarizer = _get_summarizer()
-        for token in summarizer.chat_stream(subtitle_text, req.question):
-            yield ServerSentEvent(raw_data=json.dumps(token, ensure_ascii=False), event="answer")
+        chat_graph = _get_graphs()[1]
+        async for event in _stream_graph(chat_graph, {
+            "subtitle_text": subtitle_text,
+            "question": req.question,
+        }):
+            yield ServerSentEvent(
+                raw_data=json.dumps(event["data"], ensure_ascii=False),
+                event=event["event"],
+            )
 
         yield ServerSentEvent(raw_data="[DONE]", event="done")
 
