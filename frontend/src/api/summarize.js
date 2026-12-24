@@ -74,11 +74,12 @@ function authHeaders() {
   return headers
 }
 
-export async function summarizeVideo(url, language = 'zh', callbacks = {}) {
-  const response = await fetch('/api/summarize', {
+export async function summarizeVideo(url, language = 'zh', callbacks = {}, { retry = false, signal } = {}) {
+  const response = await fetch('/api/summary-task', {
     method: 'POST',
     headers: authHeaders(),
-    body: JSON.stringify({ url, language }),
+    body: JSON.stringify({ url, language, retry }),
+    signal,
   })
 
   if (!response.ok) {

@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import logging
 import os
 from collections.abc import AsyncIterable
+from hashlib import sha256
 from tempfile import TemporaryFile
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -13,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 import transcription
 from auth import get_optional_user
-from database import check_and_increment_summary, FREE_DAILY_SUMMARY_LIMIT
+from database import check_and_increment_summary, consume_summary, get_db, FREE_DAILY_SUMMARY_LIMIT
 
 router = APIRouter(prefix="/api", tags=["AI 总结"])
 
@@ -136,6 +138,99 @@ async def _summary_events(subtitle_data, inputs, remaining, *, upload=False):
         yield _event(event["event"], event["data"])
     yield _event("quota", {"remaining": remaining, "limit": FREE_DAILY_SUMMARY_LIMIT})
     yield ServerSentEvent(raw_data="[DONE]", event="done")
+
+
+class SummaryTaskRequest(SummarizeRequest):
+    retry: bool = False
+
+
+# ponytail: single Uvicorn worker; use durable leases before running multiple workers.
+_active_tasks = set()
+
+
+@router.post("/summary-task", response_class=EventSourceResponse)
+async def summary_task(req: SummaryTaskRequest, user: dict | None = Depends(get_optional_user)) -> AsyncIterable[ServerSentEvent]:
+    if not user:
+        yield _event("error", {"message": "请先登录后使用 AI 总结功能", "need_login": True})
+        return
+    url = req.url.strip()
+    if not url or len(url) > 4096 or not 1 <= len(req.language) <= 32:
+        yield _event("error", {"message": "视频链接或语言参数无效"})
+        return
+    key = (user["id"], sha256(json.dumps([url, req.language]).encode()).hexdigest())
+    if key in _active_tasks:
+        yield _event("error", {"message": "此视频正在总结，请稍后重试", "retryable": True})
+        return
+    _active_tasks.add(key)
+    try:
+        with get_db() as conn:
+            task = conn.execute("SELECT * FROM summary_tasks WHERE user_id=? AND task_key=? AND updated_at >= datetime('now', '-7 days')", key).fetchone()
+        if task and task["status"] == "succeeded":
+            yield _event("task", {"status": "restored"})
+            for name, data in json.loads(task["result"]):
+                yield ServerSentEvent(event=name, raw_data=data)
+            yield ServerSentEvent(event="done", raw_data="[DONE]")
+            return
+        if task and not req.retry:
+            yield _event("error", {"message": "上次任务未完成，可以手动重试", "retryable": True})
+            return
+        with get_db() as conn:
+            conn.execute("DELETE FROM summary_tasks WHERE user_id=? AND updated_at < datetime('now', '-7 days')", (key[0],))
+            conn.execute("""INSERT INTO summary_tasks (user_id, task_key, status) VALUES (?, ?, 'running')
+                         ON CONFLICT(user_id, task_key) DO UPDATE SET status='running', updated_at=datetime('now')""", key)
+        yield _event("task", {"status": "running"})
+        subtitle = json.loads(task["subtitle"]) if task and task["subtitle"] else None
+        if subtitle is None:
+            subtitle = await run_in_threadpool(_get_extractor().extract, url)
+        inputs = {"subtitle_text": subtitle["full_text"], "language": req.language}
+        if not subtitle["has_subtitle"]:
+            with get_db() as conn:
+                conn.execute("DELETE FROM summary_tasks WHERE user_id=? AND task_key=?", key)
+            async for event in _summary_events(subtitle, inputs, 0):
+                yield event
+            return
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            remaining = conn.execute("SELECT remaining FROM summary_tasks WHERE user_id=? AND task_key=?", key).fetchone()[0]
+            allowed = True
+            if remaining is None:
+                allowed, remaining = consume_summary(conn, key[0])
+            if allowed:
+                conn.execute("UPDATE summary_tasks SET subtitle=?, remaining=? WHERE user_id=? AND task_key=?",
+                             (json.dumps(subtitle, ensure_ascii=False), remaining, *key))
+            else:
+                conn.execute("DELETE FROM summary_tasks WHERE user_id=? AND task_key=?", key)
+        if not allowed:
+            yield _event("error", {"message": "今日免费总结次数已用完", "need_vip": True})
+            return
+        if os.getenv("VIDEO_INDEX_ENABLED") == "1":
+            inputs["index_input"] = (key[0], url, subtitle)
+        result, parts = [], []
+        async for event in _summary_events(subtitle, inputs, remaining):
+            if event.event == "summary":
+                parts.append(json.loads(event.raw_data))
+            elif event.event == "done":
+                with get_db() as conn:
+                    conn.execute("""UPDATE summary_tasks SET status='succeeded', result=?, subtitle=NULL,
+                                 updated_at=datetime('now') WHERE user_id=? AND task_key=?""",
+                                 (json.dumps(result, ensure_ascii=False), *key))
+            elif event.event not in ("quota", "error"):
+                if event.event == "mindmap":
+                    if not "".join(parts).strip():
+                        raise ValueError("Empty summary")
+                    result.append(("summary", json.dumps("".join(parts), ensure_ascii=False)))
+                result.append((event.event, event.raw_data))
+            yield event
+    except Exception as exc:
+        logging.getLogger(__name__).warning("摘要任务失败：%s", type(exc).__name__)
+        try:
+            with get_db() as conn:
+                conn.execute("UPDATE summary_tasks SET status='failed' WHERE user_id=? AND task_key=? AND status='running'", key)
+        except Exception:
+            logging.getLogger(__name__).exception("无法保存任务失败状态")
+        yield _event("error", {"message": "摘要任务未完成，请重试", "retryable": True})
+    finally:
+        _active_tasks.discard(key)
 
 
 def _upload_error(message, status_code, **flags):

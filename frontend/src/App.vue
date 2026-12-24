@@ -34,7 +34,7 @@
                 :videoUrl="currentUrl"
                 :videoTitle="videoData.title"
                 :user="currentUser"
-                :key="summaryKey"
+                :key="`${summaryKey}:${currentUser?.id ?? 'guest'}`"
                 @loading-change="handleSummarizeLoadingChange"
                 @need-login="showAuthModal('login')"
                 @need-vip="handleOpenVip"
@@ -137,6 +137,7 @@ function handleAuthSuccess(user) {
 
 function handleLogout() {
   logoutApi()
+  summarizing.value = false
   currentUser.value = null
 }
 

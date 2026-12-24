@@ -35,6 +35,11 @@
 
           <!-- 总结摘要 Tab -->
           <div v-show="activeTab === 'summary'">
+            <div v-if="summaryTaskMessage" class="mb-3 flex flex-wrap items-center gap-3 text-sm text-text-secondary" role="status">
+              <span>{{ summaryTaskMessage }}</span>
+              <button v-if="summaryRetryable && !loading" type="button" class="font-medium text-primary underline"
+                @click="startSummarize(undefined, true)">重试总结</button>
+            </div>
             <div
               v-if="summaryText"
               class="prose prose-slate prose-sm max-w-none summary-prose"
@@ -665,6 +670,9 @@ function handleClickOutside(e) {
 const quotaInfo = ref(null)
 
 const canTranscribe = ref(false)
+const summaryTaskMessage = ref('')
+const summaryRetryable = ref(false)
+const summaryScope = new AbortController()
 
 function uploadForTranscription(event) {
   const file = event.target.files[0]
@@ -677,7 +685,12 @@ function uploadForTranscription(event) {
   startSummarize(file)
 }
 
-async function startSummarize(file) {
+async function startSummarize(file, retry = false) {
+  if (loading.value) return
+  summaryTaskMessage.value = ''
+  summaryRetryable.value = false
+  subtitleData.value = { segments: [], has_subtitle: false }
+  chatMessages.value = []
   loading.value = true
   summaryText.value = ''
   mindmapMarkdown.value = ''
@@ -687,6 +700,9 @@ async function startSummarize(file) {
 
   try {
     const callbacks = {
+      task: (data) => {
+        if (JSON.parse(data).status === 'restored') summaryTaskMessage.value = '已恢复上次总结，本次不扣额度'
+      },
       subtitle: (data) => {
         try {
           subtitleData.value = JSON.parse(data)
@@ -723,6 +739,11 @@ async function startSummarize(file) {
             emit('need-vip')
             return
           }
+          if (parsed.retryable) {
+            summaryTaskMessage.value = parsed.message
+            summaryRetryable.value = true
+            return
+          }
           if (parsed.can_transcribe) {
             canTranscribe.value = true
             return
@@ -734,9 +755,11 @@ async function startSummarize(file) {
       },
     }
     if (file) await summarizeUpload(file, callbacks)
-    else await summarizeVideo(props.videoUrl, 'zh', callbacks)
+    else await summarizeVideo(props.videoUrl, 'zh', callbacks, { retry, signal: summaryScope.signal })
   } catch (err) {
-    alert('总结请求失败: ' + err.message)
+    if (summaryScope.signal.aborted) return
+    summaryTaskMessage.value = '总结连接中断：' + err.message
+    summaryRetryable.value = !file
   } finally {
     loading.value = false
   }
@@ -815,6 +838,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  summaryScope.abort()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
   document.removeEventListener('click', handleClickOutside)
