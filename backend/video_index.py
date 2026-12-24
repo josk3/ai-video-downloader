@@ -64,9 +64,6 @@ def index_subtitles(user_id: int, url: str, subtitle_data: dict) -> dict:
     if len(chunks) > 512:
         raise ValueError("字幕片段超过单次索引上限")
 
-    import chromadb
-    from chromadb.config import Settings
-
     scope = {
         "user_id": user_id,
         "video_key": _fingerprint(url.strip()),
@@ -76,8 +73,7 @@ def index_subtitles(user_id: int, url: str, subtitle_data: dict) -> dict:
     revision = _fingerprint([scope, chunks])
     ids = [f"{revision}:{i}" for i in range(len(chunks))]
     with _index_lock:
-        client = chromadb.PersistentClient(path=str(INDEX_PATH), settings=Settings(anonymized_telemetry=False))
-        collection = client.get_or_create_collection(COLLECTION, embedding_function=None)
+        collection = _collection(create=True)
         existing = set(collection.get(where=where, include=[])["ids"])
         if existing == set(ids):
             return {"status": "reused", "chunk_count": len(chunks)}
@@ -92,3 +88,36 @@ def index_subtitles(user_id: int, url: str, subtitle_data: dict) -> dict:
         if stale := existing.difference(ids):
             collection.delete(ids=sorted(stale))
     return {"status": "indexed", "chunk_count": len(chunks)}
+
+
+def _collection(*, create=False):
+    import chromadb
+    from chromadb.config import Settings
+
+    client = chromadb.PersistentClient(path=str(INDEX_PATH), settings=Settings(anonymized_telemetry=False))
+    open_collection = client.get_or_create_collection if create else client.get_collection
+    return open_collection(COLLECTION, embedding_function=None)
+
+
+def retrieve_subtitles(user_id: int, url: str, question: str) -> list[dict]:
+    from chromadb.errors import NotFoundError
+
+    if not (Path(INDEX_PATH) / "chroma.sqlite3").is_file():
+        return []
+    where = {"$and": [{"user_id": user_id}, {"video_key": _fingerprint(url.strip())}]}
+    with _index_lock:
+        try:
+            collection = _collection()
+        except NotFoundError:
+            return []
+        if not collection.get(where=where, limit=1, include=[])["ids"]:
+            return []
+    query_embedding = _embed([question])
+    with _index_lock:
+        hits = collection.query(query_embeddings=query_embedding, where=where, n_results=5,
+                                include=["documents", "metadatas"])
+    # ponytail: 最多 5 条，每条取 1200 字，确保来源文本都进入现有问答上下文。
+    return [
+        {"start": meta["start"], "end": meta["end"], "language": meta["language"], "text": text[:1200]}
+        for text, meta in zip(hits["documents"][0], hits["metadatas"][0], strict=True)
+    ]

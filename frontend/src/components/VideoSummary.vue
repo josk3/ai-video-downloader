@@ -42,7 +42,7 @@
             ></div>
             <div v-if="loading && summaryText" class="mt-2 inline-flex items-center gap-1.5 text-xs text-text-muted">
               <span class="w-1.5 h-1.5 bg-primary rounded-full animate-pulse"></span>
-              AI 正在生成中...
+              {{ loadingMessage }}
             </div>
             <!-- 免费用户剩余次数提示 -->
             <div v-if="quotaInfo && quotaInfo.remaining >= 0 && !loading" class="mt-4 p-3 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-between">
@@ -234,8 +234,17 @@
                         : 'bg-bg-section text-text-primary rounded-bl-md border border-border-light'
                     ]"
                   >
-                    <div v-if="msg.role === 'assistant'" class="chat-prose prose prose-slate prose-sm max-w-none" v-html="renderMarkdown(msg.content)"></div>
+                    <div v-if="msg.role === 'assistant'" class="whitespace-pre-wrap break-words">{{ msg.content }}</div>
                     <span v-else>{{ msg.content }}</span>
+                    <details v-if="msg.sources?.length" class="mt-2 text-xs">
+                      <summary class="cursor-pointer text-primary">检索到的字幕片段（{{ msg.sources.length }}）</summary>
+                      <ul class="mt-2 space-y-2">
+                        <li v-for="(source, index) in msg.sources" :key="index" class="break-words">
+                          <strong>{{ formatTime(source.start) }} – {{ formatTime(source.end) }}</strong>
+                          <p>{{ source.text }}</p>
+                        </li>
+                      </ul>
+                    </details>
                     <span
                       v-if="msg.role === 'assistant' && msg.loading"
                       class="inline-block w-1.5 h-4 bg-primary/60 rounded-sm animate-pulse ml-0.5 align-text-bottom"
@@ -673,6 +682,7 @@ async function startSummarize() {
         try {
           const parsed = JSON.parse(data)
           mindmapMarkdown.value = parsed.markdown || ''
+          loadingMessage.value = '摘要和导图已生成，正在完成字幕索引…'
         } catch (e) { /* ignore parse error */ }
       },
       quota: (data) => {
@@ -700,8 +710,9 @@ async function startSummarize() {
       },
     })
   } catch (err) {
-    loading.value = false
     alert('总结请求失败: ' + err.message)
+  } finally {
+    loading.value = false
   }
 }
 
@@ -712,13 +723,24 @@ async function sendQuestion() {
   chatInput.value = ''
   chatMessages.value.push({ role: 'user', content: question })
 
-  const aiMessage = { role: 'assistant', content: '', loading: true }
-  chatMessages.value.push(aiMessage)
+  chatMessages.value.push({ role: 'assistant', content: '', loading: true, sources: [] })
+  const aiMessage = chatMessages.value.at(-1)
   chatLoading.value = true
 
-  await nextTick()
-  scrollChatToBottom()
+  let pendingText = ''
+  let frame = null
+  function flushAnswer() {
+    if (frame !== null) cancelAnimationFrame(frame)
+    frame = null
+    if (!pendingText) return
+    const container = chatContainer.value
+    const atBottom = !container || container.scrollHeight - container.scrollTop - container.clientHeight < 48
+    aiMessage.content += pendingText
+    pendingText = ''
+    if (atBottom) scrollChatToBottom()
+  }
 
+  scrollChatToBottom()
   try {
     await chatWithVideo(
       props.videoUrl,
@@ -726,29 +748,28 @@ async function sendQuestion() {
       subtitleData.value.full_text || '',
       {
         answer: (data) => {
-          try { aiMessage.content += JSON.parse(data) } catch { aiMessage.content += data }
-          scrollChatToBottom()
+          try { pendingText += JSON.parse(data) } catch { pendingText += data }
+          if (frame === null) frame = requestAnimationFrame(flushAnswer)
         },
-        done: () => {
-          aiMessage.loading = false
-          chatLoading.value = false
+        sources: (data) => {
+          flushAnswer()
+          aiMessage.sources = JSON.parse(data)
         },
         error: (data) => {
-          aiMessage.loading = false
-          chatLoading.value = false
-          try {
-            const parsed = JSON.parse(data)
-            aiMessage.content = '❌ ' + (parsed.message || '回答失败')
-          } catch (e) {
-            aiMessage.content = '❌ 回答失败'
-          }
+          flushAnswer()
+          let message = '回答失败'
+          try { message = JSON.parse(data).message || message } catch {}
+          aiMessage.content += (aiMessage.content ? '\n\n' : '') + '❌ ' + message
         },
       }
     )
   } catch (err) {
+    flushAnswer()
+    aiMessage.content += (aiMessage.content ? '\n\n' : '') + '❌ 请求失败: ' + err.message
+  } finally {
+    flushAnswer()
     aiMessage.loading = false
     chatLoading.value = false
-    aiMessage.content = '❌ 请求失败: ' + err.message
   }
 }
 

@@ -71,7 +71,7 @@ def _get_graphs():
         summarizer = _get_summarizer()
         _get_graphs._instances = (
             build_summary_graph(summarizer),
-            build_chat_graph(summarizer),
+            build_chat_graph(summarizer, lambda url: _get_extractor().extract(url)),
         )
     return _get_graphs._instances
 
@@ -145,31 +145,16 @@ async def summarize_video(req: SummarizeRequest, user: dict | None = Depends(get
 async def chat_with_video(req: ChatRequest, user: dict | None = Depends(get_optional_user)) -> AsyncIterable[ServerSentEvent]:
     """AI 视频问答（SSE 流式）"""
     try:
-        if not req.subtitle_text.strip():
-            loop = asyncio.get_event_loop()
-            extractor = _get_extractor()
-            subtitle_data = await loop.run_in_executor(
-                None, extractor.extract, req.url
-            )
-            if not subtitle_data["has_subtitle"]:
-                yield ServerSentEvent(
-                    raw_data=json.dumps({"message": "该视频没有可用的字幕，无法回答问题"}, ensure_ascii=False),
-                    event="error",
-                )
-                return
-            subtitle_text = subtitle_data["full_text"]
-        else:
-            subtitle_text = req.subtitle_text
-
-        chat_graph = _get_graphs()[1]
-        async for event in _stream_graph(chat_graph, {
-            "subtitle_text": subtitle_text,
-            "question": req.question,
-        }):
+        inputs = {"url": req.url, "subtitle_text": req.subtitle_text, "question": req.question}
+        if user and os.getenv("VIDEO_INDEX_ENABLED") == "1" and req.question.strip():
+            inputs["index_user_id"] = user["id"]
+        async for event in _stream_graph(_get_graphs()[1], inputs):
             yield ServerSentEvent(
                 raw_data=json.dumps(event["data"], ensure_ascii=False),
                 event=event["event"],
             )
+            if event["event"] == "error":
+                return
 
         yield ServerSentEvent(raw_data="[DONE]", event="done")
 

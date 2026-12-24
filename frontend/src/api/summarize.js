@@ -12,9 +12,11 @@ async function handleSSEStream(response, callbacks) {
   let currentEvent = ''
   let dataLines = []
   let hasData = false
+  let finished = false
 
   function dispatch() {
     if (hasData && currentEvent) {
+      finished = currentEvent === 'done' || currentEvent === 'error'
       const handler = callbacks[currentEvent]
       if (handler) handler(dataLines.join('\n'))
     }
@@ -23,38 +25,46 @@ async function handleSSEStream(response, callbacks) {
     currentEvent = ''
   }
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
 
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() || ''
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
 
-    for (const line of lines) {
-      if (line === '') {
-        dispatch()
-        continue
-      }
+      for (const rawLine of lines) {
+        const line = rawLine.replace(/\r$/, '')
+        if (line === '') {
+          dispatch()
+          if (finished) return
+          continue
+        }
 
-      if (line.startsWith(':')) continue
+        if (line.startsWith(':')) continue
 
-      const colonIdx = line.indexOf(':')
-      if (colonIdx < 0) continue
+        const colonIdx = line.indexOf(':')
+        if (colonIdx < 0) continue
 
-      const field = line.slice(0, colonIdx)
-      let val = line.slice(colonIdx + 1)
-      if (val.startsWith(' ')) val = val.slice(1)
+        const field = line.slice(0, colonIdx)
+        let val = line.slice(colonIdx + 1)
+        if (val.startsWith(' ')) val = val.slice(1)
 
-      if (field === 'event') {
-        currentEvent = val
-      } else if (field === 'data') {
-        hasData = true
-        dataLines.push(val)
+        if (field === 'event') {
+          currentEvent = val
+        } else if (field === 'data') {
+          hasData = true
+          dataLines.push(val)
+        }
       }
     }
+    dispatch()
+    if (!finished) throw new Error('连接已断开，未收到完成信号')
+  } finally {
+    reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
-  dispatch()
 }
 
 function authHeaders() {

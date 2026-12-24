@@ -85,8 +85,37 @@ def run():
                     subtitle["segments"][1]["text"] = "丙"
                     summarize("failed")
                 summarize("indexed")
-                assert post("/api/chat", {**payload, "question": "问题", "subtitle_text": "字幕"}) == [("answer", "答"), ("done", "[DONE]")]
+                def chat(url=url, text="浏览器字幕"):
+                    return post("/api/chat", {"url": url, "question": "问题", "subtitle_text": text})
+
+                plain = [("answer", "答"), ("done", "[DONE]")]
+                extractor.reset_mock()
+                events = chat(text="")
+                assert [name for name, _ in events] == ["answer", "sources", "done"], events
+                sources = events[1][1]
+                assert {(item["start"], item["end"], item["language"], item["text"]) for item in sources} == {
+                    (2, 4, "zh", "甲"), (65, 70, "zh", "丙"),
+                }
+                assert model.chat_stream.call_args.args == ("\n\n".join(item["text"] for item in sources), "问题")
+                extractor.extract.assert_not_called()
+                user["id"] = 3
+                assert chat() == plain
+                assert model.chat_stream.call_args.args[0] == "浏览器字幕"
+                user["id"] = 1
+                assert chat(url="https://example.test/missing") == plain
+                with patch.object(index, "_embed", side_effect=RuntimeError("offline")):
+                    assert chat(text="") == plain
+                    extractor.extract.assert_called_once_with(url)
+                model.chat_stream.side_effect = RuntimeError("model unavailable")
+                try:
+                    assert [name for name, _ in chat()] == ["error"]
+                finally:
+                    model.chat_stream.side_effect = lambda *_: iter(["答"])
+                os.environ["VIDEO_INDEX_ENABLED"] = "0"
+                assert chat() == plain
+                os.environ["VIDEO_INDEX_ENABLED"] = "1"
                 user.clear()
+                assert chat() == plain
                 assert post("/api/summarize", payload)[0][1]["need_login"] is True
 
             collection = chromadb.PersistentClient(path=directory, settings=Settings(anonymized_telemetry=False)).get_collection(index.COLLECTION, embedding_function=None)
@@ -100,7 +129,7 @@ def run():
         finally:
             server.should_exit = True
             thread.join(timeout=10)
-    print("视频索引验收通过：HTTP/SSE、分块时间戳、持久化检索、复用、隔离、更新与故障降级。")
+    print("视频索引验收通过：HTTP/SSE、分块时间戳、持久化检索、复用、隔离、更新、故障降级、问答检索与时间戳来源。")
 
 
 if __name__ == "__main__":

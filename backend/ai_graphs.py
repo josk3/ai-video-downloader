@@ -19,6 +19,9 @@ class ChatState(TypedDict, total=False):
     subtitle_text: str
     question: str
     answer: str
+    url: str
+    index_user_id: int
+    sources: list[dict]
 
 
 def _emit(event: dict) -> None:
@@ -66,20 +69,44 @@ def build_summary_graph(summarizer):
     return graph.compile()
 
 
-def build_chat_graph(summarizer):
-    """构建视频问答图；保留现有流式输出格式。"""
+def build_chat_graph(summarizer, extract_subtitles):
+    """先查私有索引，再按需加载旧版字幕上下文。"""
+
+    def retrieve(state: ChatState):
+        from video_index import retrieve_subtitles
+
+        try:
+            sources = retrieve_subtitles(state["index_user_id"], state["url"], state["question"])
+        except Exception as exc:
+            logging.getLogger(__name__).warning("字幕检索失败：%s", type(exc).__name__)
+            sources = []
+        return {"sources": sources}
 
     def answer(state: ChatState):
+        sources = state.get("sources", [])
+        if sources:
+            subtitle_text = "\n\n".join(source["text"] for source in sources)
+        else:
+            subtitle_text = state["subtitle_text"]
+            if not subtitle_text.strip():
+                subtitle = extract_subtitles(state["url"])
+                if not subtitle["has_subtitle"]:
+                    _emit({"event": "error", "data": {"message": "该视频没有可用的字幕，无法回答问题"}})
+                    return {}
+                subtitle_text = subtitle["full_text"]
         parts = []
-        for token in summarizer.chat_stream(
-            state["subtitle_text"], state["question"]
-        ):
+        for token in summarizer.chat_stream(subtitle_text, state["question"]):
             parts.append(token)
             _emit({"event": "answer", "data": token})
-        return {"answer": "".join(parts)}
+        result = "".join(parts)
+        if sources and result.strip():
+            _emit({"event": "sources", "data": sources})
+        return {"answer": result}
 
     graph = StateGraph(ChatState)
+    graph.add_node("retrieve", retrieve)
     graph.add_node("answer", answer)
-    graph.add_edge(START, "answer")
+    graph.add_conditional_edges(START, lambda state: "retrieve" if "index_user_id" in state else "answer", ["retrieve", "answer"])
+    graph.add_edge("retrieve", "answer")
     graph.add_edge("answer", END)
     return graph.compile()
