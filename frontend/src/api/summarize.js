@@ -101,3 +101,16 @@ export async function chatWithVideo(url, question, subtitleText = '', callbacks 
 
   await handleSSEStream(response, callbacks)
 }
+
+
+export async function summarizeUpload(file, callbacks = {}) {
+  const response = await fetch('/api/summarize-upload', {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
+    body: file,
+  })
+  if (!response.headers.get('Content-Type')?.startsWith('text/event-stream')) {
+    throw new Error(`请求失败: ${response.status}`)
+  }
+  await handleSSEStream(response, callbacks)
+}

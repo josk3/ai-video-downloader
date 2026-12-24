@@ -4,11 +4,14 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncIterable
+from tempfile import TemporaryFile
 
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.sse import EventSourceResponse, ServerSentEvent
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.sse import EventSourceResponse, ServerSentEvent, format_sse_event
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
+import transcription
 from auth import get_optional_user
 from database import check_and_increment_summary, FREE_DAILY_SUMMARY_LIMIT
 
@@ -89,12 +92,8 @@ async def summarize_video(req: SummarizeRequest, user: dict | None = Depends(get
     AI 视频总结（SSE 流式）
     事件类型: subtitle / summary / mindmap / video_index（可选） / done / error / quota
     """
-    allowed, remaining, message = _check_summary_permission(user)
-    if not allowed:
-        yield ServerSentEvent(
-            raw_data=json.dumps({"message": message, "need_login": user is None, "need_vip": user is not None}, ensure_ascii=False),
-            event="error",
-        )
+    if user is None:
+        yield _event("error", {"message": "请先登录后使用 AI 总结功能", "need_login": True})
         return
 
     try:
@@ -104,35 +103,17 @@ async def summarize_video(req: SummarizeRequest, user: dict | None = Depends(get
             None, extractor.extract, req.url
         )
 
-        yield ServerSentEvent(
-            raw_data=json.dumps(subtitle_data, ensure_ascii=False),
-            event="subtitle",
-        )
-
-        if not subtitle_data["has_subtitle"]:
-            yield ServerSentEvent(
-                raw_data=json.dumps({"message": "该视频没有可用的字幕，无法生成总结"}, ensure_ascii=False),
-                event="error",
-            )
-            return
-
+        remaining = 0
+        if subtitle_data["has_subtitle"]:
+            allowed, remaining, message = _check_summary_permission(user)
+            if not allowed:
+                yield _event("error", {"message": message, "need_vip": True})
+                return
         inputs = {"subtitle_text": subtitle_data["full_text"], "language": req.language}
         if os.getenv("VIDEO_INDEX_ENABLED") == "1":
             inputs["index_input"] = (user["id"], req.url, subtitle_data)
-        summary_graph, _ = _get_graphs()
-        async for event in _stream_graph(summary_graph, inputs):
-            yield ServerSentEvent(
-                raw_data=json.dumps(event["data"], ensure_ascii=False),
-                event=event["event"],
-            )
-
-        quota_info = {"remaining": remaining, "limit": FREE_DAILY_SUMMARY_LIMIT}
-        yield ServerSentEvent(
-            raw_data=json.dumps(quota_info, ensure_ascii=False),
-            event="quota",
-        )
-
-        yield ServerSentEvent(raw_data="[DONE]", event="done")
+        async for event in _summary_events(subtitle_data, inputs, remaining):
+            yield event
 
     except Exception as e:
         yield ServerSentEvent(
@@ -141,12 +122,79 @@ async def summarize_video(req: SummarizeRequest, user: dict | None = Depends(get
         )
 
 
+def _event(name, data):
+    return ServerSentEvent(event=name, raw_data=json.dumps(data, ensure_ascii=False))
+
+
+async def _summary_events(subtitle_data, inputs, remaining, *, upload=False):
+    yield _event("subtitle", subtitle_data)
+    if not subtitle_data["has_subtitle"]:
+        yield _event("error", {"message": "未找到可用字幕或可识别语音",
+                               "can_transcribe": transcription.enabled() and not upload})
+        return
+    async for event in _stream_graph(_get_graphs()[0], inputs):
+        yield _event(event["event"], event["data"])
+    yield _event("quota", {"remaining": remaining, "limit": FREE_DAILY_SUMMARY_LIMIT})
+    yield ServerSentEvent(raw_data="[DONE]", event="done")
+
+
+def _upload_error(message, status_code, **flags):
+    event = _event("error", {"message": message, **flags})
+    return EventSourceResponse(iter([format_sse_event(event=event.event, data_str=event.raw_data)]),
+                               status_code=status_code)
+
+
+@router.post("/summarize-upload", responses={200: {"content": {"text/event-stream": {}}}})
+async def summarize_upload(request: Request, user: dict | None = Depends(get_optional_user)):
+    # Read the body before returning a streaming response; both must not consume ASGI receive concurrently.
+    if not user:
+        return _upload_error("请先登录后使用本地转录", 401, need_login=True)
+    if not transcription.enabled():
+        return _upload_error("本地转录未启用", 503)
+    if not transcription.TRANSCRIPTION_SLOT.acquire(blocking=False):
+        return _upload_error("已有转录在运行，请稍后重试", 429)
+    try:
+        with TemporaryFile() as media:
+            size = 0
+            async with asyncio.timeout(90):
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > transcription.MAX_UPLOAD:
+                        return _upload_error("文件不得超过 64 MiB", 413)
+                    media.write(chunk)
+            if not size:
+                return _upload_error("请上传非空音视频文件", 400)
+            allowed, remaining, message = _check_summary_permission(user)
+            if not allowed:
+                return _upload_error(message, 403, need_vip=True)
+            media.seek(0)
+            subtitle_data = await run_in_threadpool(transcription.transcribe, media)
+    except ValueError as exc:
+        return _upload_error(str(exc), 422)
+    except TimeoutError:
+        return _upload_error("上传超时，请重试", 408)
+    except Exception:
+        return _upload_error("本地转录失败，请检查 FFmpeg、Whisper 模型和依赖配置", 503)
+    finally:
+        transcription.TRANSCRIPTION_SLOT.release()
+
+    async def stream():
+        try:
+            async for event in _summary_events(subtitle_data, {"subtitle_text": subtitle_data["full_text"]}, remaining, upload=True):
+                yield format_sse_event(event=event.event, data_str=event.raw_data)
+        except Exception:
+            event = _event("error", {"message": "转录成功，但生成摘要或导图失败"})
+            yield format_sse_event(event=event.event, data_str=event.raw_data)
+
+    return EventSourceResponse(stream())
+
+
 @router.post("/chat", response_class=EventSourceResponse)
 async def chat_with_video(req: ChatRequest, user: dict | None = Depends(get_optional_user)) -> AsyncIterable[ServerSentEvent]:
     """AI 视频问答（SSE 流式）"""
     try:
         inputs = {"url": req.url, "subtitle_text": req.subtitle_text, "question": req.question}
-        if user and os.getenv("VIDEO_INDEX_ENABLED") == "1" and req.question.strip():
+        if user and req.url and os.getenv("VIDEO_INDEX_ENABLED") == "1" and req.question.strip():
             inputs["index_user_id"] = user["id"]
         async for event in _stream_graph(_get_graphs()[1], inputs):
             yield ServerSentEvent(

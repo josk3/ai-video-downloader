@@ -44,6 +44,12 @@
               <span class="w-1.5 h-1.5 bg-primary rounded-full animate-pulse"></span>
               {{ loadingMessage }}
             </div>
+            <div v-if="canTranscribe && !loading && !subtitleData.has_subtitle" class="mt-4 rounded-xl border border-border p-4 text-sm space-y-2">
+              <p class="font-medium">未找到可用字幕</p>
+              <label class="block" for="transcription-file">上传你有权处理的本地音视频，生成转录字幕</label>
+              <input id="transcription-file" type="file" accept="audio/*,video/*,.mkv,.m4a" @change="uploadForTranscription" />
+              <p class="text-text-secondary">最多 64 MiB、10 分钟。音轨在本机转录，生成的字幕会发送给摘要模型。</p>
+            </div>
             <!-- 免费用户剩余次数提示 -->
             <div v-if="quotaInfo && quotaInfo.remaining >= 0 && !loading" class="mt-4 p-3 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-between">
               <span class="text-sm text-blue-700">
@@ -62,7 +68,7 @@
                 <div class="text-sm text-text-secondary">
                   共 {{ subtitleData.segments.length }} 条字幕
                   <span v-if="subtitleData.language" class="ml-2 px-2 py-0.5 bg-primary-light text-primary rounded-full text-xs">
-                    {{ subtitleData.subtitle_type === 'manual' ? '人工字幕' : '自动字幕' }} · {{ subtitleData.language }}
+                    {{ subtitleData.subtitle_type === 'transcribed' ? '本地转录' : subtitleData.subtitle_type === 'manual' ? '人工字幕' : '自动字幕' }} · {{ subtitleData.language }}
                   </span>
                 </div>
                 <div class="flex items-center gap-3">
@@ -289,7 +295,7 @@ import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { marked } from 'marked'
 import { Transformer } from 'markmap-lib'
 import { Markmap } from 'markmap-view'
-import { summarizeVideo, chatWithVideo } from '../api/summarize.js'
+import { summarizeVideo, summarizeUpload, chatWithVideo } from '../api/summarize.js'
 
 const props = defineProps({
   videoUrl: { type: String, required: true },
@@ -658,15 +664,29 @@ function handleClickOutside(e) {
 
 const quotaInfo = ref(null)
 
-async function startSummarize() {
+const canTranscribe = ref(false)
+
+function uploadForTranscription(event) {
+  const file = event.target.files[0]
+  event.target.value = ''
+  if (!file) return
+  if (file.size > 64 * 1024 * 1024) {
+    alert('文件不得超过 64 MiB')
+    return
+  }
+  startSummarize(file)
+}
+
+async function startSummarize(file) {
   loading.value = true
   summaryText.value = ''
   mindmapMarkdown.value = ''
   quotaInfo.value = null
-  loadingMessage.value = '正在提取视频字幕...'
+  if (!file) canTranscribe.value = false
+  loadingMessage.value = file ? '正在上传并在本机转录语音…' : '正在提取视频字幕...'
 
   try {
-    await summarizeVideo(props.videoUrl, 'zh', {
+    const callbacks = {
       subtitle: (data) => {
         try {
           subtitleData.value = JSON.parse(data)
@@ -682,7 +702,7 @@ async function startSummarize() {
         try {
           const parsed = JSON.parse(data)
           mindmapMarkdown.value = parsed.markdown || ''
-          loadingMessage.value = '摘要和导图已生成，正在完成字幕索引…'
+          loadingMessage.value = file ? '摘要和导图已生成，正在收尾…' : '摘要和导图已生成，正在完成处理…'
         } catch (e) { /* ignore parse error */ }
       },
       quota: (data) => {
@@ -703,12 +723,18 @@ async function startSummarize() {
             emit('need-vip')
             return
           }
+          if (parsed.can_transcribe) {
+            canTranscribe.value = true
+            return
+          }
           alert(parsed.message || '总结失败')
         } catch (e) {
           alert('总结失败: ' + data)
         }
       },
-    })
+    }
+    if (file) await summarizeUpload(file, callbacks)
+    else await summarizeVideo(props.videoUrl, 'zh', callbacks)
   } catch (err) {
     alert('总结请求失败: ' + err.message)
   } finally {
@@ -743,7 +769,7 @@ async function sendQuestion() {
   scrollChatToBottom()
   try {
     await chatWithVideo(
-      props.videoUrl,
+      subtitleData.value.subtitle_type === 'transcribed' ? '' : props.videoUrl,
       question,
       subtitleData.value.full_text || '',
       {

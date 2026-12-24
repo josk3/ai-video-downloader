@@ -1,8 +1,10 @@
 """从项目根目录运行：backend/.venv/bin/python backend/test_video_index.py [--ollama]"""
 
+import io
 import json
 import os
 import sys
+import wave
 from socket import socket
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -42,8 +44,8 @@ def run():
     with TemporaryDirectory() as directory, socket() as sock, patch.object(index, "INDEX_PATH", directory), \
             patch.object(index, "_embed", embed), patch.object(api, "_get_summarizer", return_value=model), \
             patch.object(api, "_get_extractor", return_value=extractor), \
-            patch.object(api, "check_and_increment_summary", return_value=(True, 2)), \
-            patch.dict(os.environ, {"VIDEO_INDEX_ENABLED": "0"}):
+            patch.object(api, "check_and_increment_summary", return_value=(True, 2)) as quota, \
+            patch.dict(os.environ, {"VIDEO_INDEX_ENABLED": "0", "WHISPER_MODEL_PATH": ""}):
         sock.bind(("127.0.0.1", 0))
         sock.listen()
         server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
@@ -54,6 +56,9 @@ def run():
                 def post(path, body):
                     response = client.post(path, json=body)
                     response.raise_for_status()
+                    return read_events(response)
+
+                def read_events(response):
                     assert response.headers["content-type"].startswith("text/event-stream")
                     events = []
                     for block in response.text.replace("\r\n", "\n").strip().split("\n\n"):
@@ -70,6 +75,48 @@ def run():
                     if expected:
                         assert events[4][1]["status"] == expected, events
                     return dict(events).get("video_index")
+
+                upload_path = "/api/summarize-upload"
+                assert client.post(upload_path, content=b"audio").status_code == 503
+                with TemporaryDirectory() as model_dir, patch.dict(os.environ, {"WHISPER_MODEL_PATH": model_dir}):
+                    from pathlib import Path
+                    for name in ("model.bin", "tokenizer.json"):
+                        (Path(model_dir) / name).touch()
+                    extractor.extract.return_value = {"has_subtitle": False, "full_text": ""}
+                    try:
+                        calls = quota.call_count
+                        assert dict(post("/api/summarize", payload))["error"]["can_transcribe"] is True
+                        assert quota.call_count == calls
+                    finally:
+                        extractor.extract.return_value = subtitle
+                    assert client.post(upload_path, content=b"").status_code == 400
+                    with patch.object(api.transcription, "MAX_UPLOAD", 4):
+                        assert client.post(upload_path, content=iter([b"123", b"45"])).status_code == 413
+                    assert client.post(upload_path, content=b"invalid media").status_code == 422
+                    wav = io.BytesIO()
+                    with wave.open(wav, "wb") as output:
+                        output.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                        output.writeframes(bytes(16000))
+
+                    def recognize(decoded, *, vad_filter):
+                        assert vad_filter
+                        with wave.open(decoded, "rb") as audio:
+                            assert audio.getframerate() == 16000 and audio.getnframes() == 16000
+                        return [SimpleNamespace(start=0.1, end=0.9, text=" 测试转录 ")], SimpleNamespace(language="zh")
+
+                    os.environ["VIDEO_INDEX_ENABLED"] = "1"
+                    with patch.object(api.transcription, "_model", return_value=SimpleNamespace(transcribe=recognize)):
+                        response = client.post(upload_path, content=wav.getvalue()).raise_for_status()
+                    events = read_events(response)
+                    assert [name for name, _ in events] == ["subtitle", "summary", "summary", "mindmap", "quota", "done"], events
+                    assert events[0][1]["subtitle_type"] == "transcribed"
+                    assert events[0][1]["segments"] == [{"start": 0.1, "end": 0.9, "text": "测试转录"}]
+                    assert post("/api/chat", {"url": "", "question": "问题", "subtitle_text": "测试转录"}) == [("answer", "答"), ("done", "[DONE]")]
+                    assert embed.call_count == 0
+                    os.environ["VIDEO_INDEX_ENABLED"] = "0"
+                    user.clear()
+                    assert client.post(upload_path, content=b"audio").status_code == 401
+                    user["id"] = 1
 
                 summarize(None)
                 assert embed.call_count == 0
@@ -129,7 +176,7 @@ def run():
         finally:
             server.should_exit = True
             thread.join(timeout=10)
-    print("视频索引验收通过：HTTP/SSE、分块时间戳、持久化检索、复用、隔离、更新、故障降级、问答检索与时间戳来源。")
+    print("视频索引验收通过：HTTP/SSE、分块时间戳、持久化检索、复用、隔离、更新、故障降级、问答检索、时间戳来源与本地上传转录。")
 
 
 if __name__ == "__main__":
