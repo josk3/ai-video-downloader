@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import transcription
+import video_visual
 from auth import get_optional_user
 from database import check_and_increment_summary, consume_summary, get_db, FREE_DAILY_SUMMARY_LIMIT
 
@@ -282,6 +283,38 @@ async def summarize_upload(request: Request, user: dict | None = Depends(get_opt
             yield format_sse_event(event=event.event, data_str=event.raw_data)
 
     return EventSourceResponse(stream())
+
+
+@router.post("/video-visual")
+async def video_visual_upload(request: Request, user: dict | None = Depends(get_optional_user)):
+    if not user:
+        raise HTTPException(401, "请先登录后分析本地视频")
+    if os.getenv("VIDEO_VISUAL_ENABLED") != "1":
+        raise HTTPException(503, "视觉分析未启用，请在后端配置 VIDEO_VISUAL_ENABLED=1")
+    if request.headers.get("content-type") != "application/octet-stream":
+        raise HTTPException(415, "请上传视频文件")
+    if not video_visual.SLOT.acquire(blocking=False):
+        raise HTTPException(429, "已有视觉分析在运行，请稍后重试")
+    try:
+        with TemporaryFile() as media:
+            size = 0
+            async with asyncio.timeout(90):
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > transcription.MAX_UPLOAD:
+                        raise HTTPException(413, "文件不得超过 64 MiB")
+                    media.write(chunk)
+            if not size:
+                raise HTTPException(400, "请上传非空视频文件")
+            return await run_in_threadpool(video_visual.analyze, media)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except FileNotFoundError:
+        raise HTTPException(503, "未找到 FFmpeg 或 ffprobe") from None
+    except TimeoutError:
+        raise HTTPException(408, "上传超时，请重试") from None
+    finally:
+        video_visual.SLOT.release()
 
 
 @router.post("/chat", response_class=EventSourceResponse)

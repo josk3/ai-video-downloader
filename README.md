@@ -19,7 +19,7 @@
 
 SaveAny 是一个可以在本地运行的视频下载与笔记工具。粘贴链接后，左侧列出视频信息、可用画质和下载选项，右侧可以查看带时间戳的字幕、阅读摘要、浏览思维导图，或围绕视频内容提问。
 
-**只想下载视频？** 启动前后端即可，不需要 DeepSeek 或 Stripe 账号。AI 功能依赖视频平台提供的字幕，会员支付可以单独配置。
+**只想下载视频？** 启动前后端即可，不需要 DeepSeek 或 Stripe 账号。字幕笔记与本地视频视觉分析可按需配置；会员支付不影响下载。
 
 <a id="quick-start"></a>
 
@@ -106,6 +106,13 @@ cp -n .env.example .env
 配置登录密钥和 DeepSeek 密钥后，注册并登录，选择一个带字幕的视频进行解析。免费账号每天可发起 3 次总结，按 UTC 日期重置；有效期内的 VIP 不受此次数限制。
 
 生成笔记时，后端会把相关字幕文本发给 DeepSeek，问答还会发送你的问题。请确认内容允许交由第三方处理，API 调用可能产生费用。
+
+### 分析本地视频
+
+1. 确认 FFmpeg 和 ffprobe 支持 `fd` 协议，并在 `backend/.env` 设置 `VIDEO_VISUAL_ENABLED=1`。
+2. 配置 OCR：macOS 可在项目根目录运行 `clang -fobjc-arc -framework Foundation -framework Vision backend/vision_ocr.m -o "$HOME/.saveany-vision-ocr"`，再设置 `VISUAL_OCR_HELPER` 为生成文件的绝对路径。也可安装 Tesseract 并设置 `VISUAL_OCR_LANG=eng`（中英文可用 `chi_sim+eng`，需安装对应语言包）。
+3. 可选：启动本机 Ollama，使用已下载、支持图像的本地模型，例如 `VISUAL_MODEL=qwen3.5:4b`；建议以 `OLLAMA_NO_CLOUD=1` 启动 Ollama，禁用云功能。模型未配置时仍可查看画面和 OCR。
+4. 重启后端，登录并解析一条链接，在右侧选择「视觉分析」，上传自己的 MP4、MOV 或 WebM（最多 64 MiB、10 分钟）。所选文件与链接无关，不扣摘要额度。使用自托管远程站点时，文件会上传到该站点的后端。
 
 <details>
 <summary><strong>本地测试 Stripe 会员支付</strong></summary>

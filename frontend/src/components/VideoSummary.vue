@@ -30,7 +30,8 @@
           <!-- 加载状态 -->
           <div v-if="loading && !summaryText && activeTab === 'summary'" class="flex flex-col items-center justify-center py-16">
             <div class="w-12 h-12 border-4 border-primary/20 border-t-primary rounded-full animate-spin mb-4"></div>
-            <p class="text-text-secondary text-sm">{{ loadingMessage }}</p>
+            <p class="text-text-secondary text-sm" role="status">{{ loadingMessage }}</p>
+            <p v-if="transcriptionFilename" class="mt-2 max-w-full break-words text-sm text-text-muted">{{ transcriptionFilename }}</p>
           </div>
 
           <!-- 总结摘要 Tab -->
@@ -43,7 +44,7 @@
             <div
               v-if="summaryText"
               class="prose prose-slate prose-sm max-w-none summary-prose"
-              v-html="renderedSummary"
+              v-html="renderMarkdown(summaryText)"
             ></div>
             <div v-if="loading && summaryText" class="mt-2 inline-flex items-center gap-1.5 text-xs text-text-muted">
               <span class="w-1.5 h-1.5 bg-primary rounded-full animate-pulse"></span>
@@ -51,8 +52,9 @@
             </div>
             <div v-if="canTranscribe && !loading && !subtitleData.has_subtitle" class="mt-4 rounded-xl border border-border p-4 text-sm space-y-2">
               <p class="font-medium">未找到可用字幕</p>
-              <label class="block" for="transcription-file">上传你有权处理的本地音视频，生成转录字幕</label>
-              <input id="transcription-file" type="file" accept="audio/*,video/*,.mkv,.m4a" @change="uploadForTranscription" />
+              <p>选择有权处理的本地文件后，自动开始转录。</p>
+              <button type="button" :class="uploadButtonClass" @click="transcriptionInput?.click()">选择音频或视频</button>
+              <input ref="transcriptionInput" hidden type="file" accept="audio/*,video/*,.mkv,.m4a" @change="uploadForTranscription" />
               <p class="text-text-secondary">最多 64 MiB、10 分钟。音轨在本机转录，生成的字幕会发送给摘要模型。</p>
             </div>
             <!-- 免费用户剩余次数提示 -->
@@ -214,7 +216,7 @@
             </div>
           </div>
 
-          <!-- AI 问答 Tab -->
+          <!-- 字幕报告 Tab -->
           <div v-if="activeTab === 'report'" class="space-y-3 text-sm">
             <p v-if="!reportText" class="py-8 text-center text-text-muted" role="status">
               {{ loading ? '等待可用字幕…' : '没有可用字幕，无法生成报告。' }}
@@ -232,6 +234,37 @@
             </template>
           </div>
 
+          <div v-if="activeTab === 'visual'" class="space-y-3 text-sm">
+            <h2 class="font-semibold">分析本地视频</h2>
+            <p class="text-text-muted">只分析所选文件，与当前链接无关。支持 MP4、MOV、WebM，最多 64 MiB、10 分钟；不扣摘要额度。</p>
+            <button v-if="!user" type="button" class="text-primary underline" @click="emit('need-login')">登录后分析</button>
+            <div v-else class="flex flex-wrap items-center gap-3">
+              <button type="button" :class="uploadButtonClass" :disabled="visualLoading" @click="visualInput?.click()">
+                {{ visualLoading ? '正在分析…' : visualFilename ? '更换本地视频' : '选择本地视频' }}
+              </button>
+              <input ref="visualInput" hidden type="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm" @change="startVisual" />
+              <span v-if="visualFilename" class="min-w-0 break-words text-text-secondary">{{ visualFilename }}</span>
+            </div>
+            <p v-if="user && !visualFilename" class="text-text-secondary">选择有权处理的文件后，自动开始分析。</p>
+            <p v-if="visualLoading" role="status">正在抽取画面、识别文字和生成解读…</p>
+            <p v-if="visualError" role="alert" class="text-red-600">{{ visualError }}</p>
+            <template v-if="visualResult">
+              <ul v-if="visualResult.warnings.length" class="text-text-muted" role="status">
+                <li v-for="warning in visualResult.warnings" :key="warning">{{ warning }}</li>
+              </ul>
+              <section v-if="visualResult.interpretation" class="rounded-lg border border-border-light p-3">
+                <h3 class="font-semibold">模型解读（仅基于下列画面）</h3>
+                <div class="prose prose-slate prose-sm max-w-none break-words overflow-x-auto summary-prose" v-html="renderMarkdown(visualResult.interpretation)"></div>
+              </section>
+              <figure v-for="frame in visualResult.frames" :key="frame.seconds" class="rounded-lg border border-border-light p-3">
+                <figcaption class="mb-2 font-medium">采样点 {{ frame.seconds }} 秒</figcaption>
+                <img :src="'data:image/jpeg;base64,' + frame.image" :alt="`采样点 ${frame.seconds} 秒的画面`" class="max-h-64 max-w-full rounded object-contain" />
+                <p class="mt-2 whitespace-pre-wrap break-words">OCR：{{ frame.text === null ? '识别不可用' : frame.text || '未识别到文字' }}</p>
+              </figure>
+            </template>
+          </div>
+
+          <!-- AI 问答 Tab -->
           <div v-show="activeTab === 'qa'">
             <div class="space-y-4">
               <!-- 对话列表 -->
@@ -262,7 +295,7 @@
                         : 'bg-bg-section text-text-primary rounded-bl-md border border-border-light'
                     ]"
                   >
-                    <div v-if="msg.role === 'assistant'" class="whitespace-pre-wrap break-words">{{ msg.content }}</div>
+                    <div v-if="msg.role === 'assistant'" class="prose prose-slate prose-sm max-w-none break-words overflow-x-auto summary-prose" v-html="renderMarkdown(msg.content)"></div>
                     <span v-else>{{ msg.content }}</span>
                     <details v-if="msg.sources?.length" class="mt-2 text-xs">
                       <summary class="cursor-pointer text-primary">检索到的字幕片段（{{ msg.sources.length }}）</summary>
@@ -314,11 +347,11 @@
 
 <script setup>
 import { computed, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
-import { marked } from 'marked'
+import { renderMarkdown } from '../api/renderMarkdown.js'
 import { buildSubtitleReport, reportCues } from '../api/subtitleReport.mjs'
 import { Transformer } from 'markmap-lib'
 import { Markmap } from 'markmap-view'
-import { summarizeVideo, summarizeUpload, chatWithVideo } from '../api/summarize.js'
+import { summarizeVideo, summarizeUpload, chatWithVideo, analyzeVideoVisual } from '../api/summarize.js'
 
 const props = defineProps({
   videoUrl: { type: String, required: true },
@@ -333,6 +366,7 @@ const tabs = [
   { key: 'mindmap', label: '思维导图', icon: '🧠' },
   { key: 'qa', label: 'AI 问答', icon: '💬' },
   { key: 'report', label: '字幕报告', icon: '📋' },
+  { key: 'visual', label: '视觉分析', icon: '🖼️' },
 ]
 
 const activeTab = ref('summary')
@@ -358,6 +392,33 @@ function downloadReport() {
   triggerDownload(new Blob([reportText.value], { type: 'text/plain;charset=utf-8' }), `${getSafeFilename()} - 字幕报告.txt`)
 }
 
+const visualResult = ref(null)
+const visualFilename = ref('')
+const visualError = ref('')
+const visualLoading = ref(false)
+const visualScope = new AbortController()
+
+async function startVisual(event) {
+  const file = event.target.files[0]
+  event.target.value = ''
+  if (!file || visualLoading.value) return
+  visualResult.value = null
+  visualError.value = ''
+  if (!file.size || file.size > 64 * 1024 * 1024) {
+    visualError.value = '请选择不超过 64 MiB 的非空视频文件'
+    return
+  }
+  visualFilename.value = file.name
+  visualLoading.value = true
+  try {
+    visualResult.value = await analyzeVideoVisual(file, visualScope.signal)
+  } catch (error) {
+    if (!visualScope.signal.aborted) visualError.value = error.message
+  } finally {
+    visualLoading.value = false
+  }
+}
+
 const subtitleExpanded = ref(false)
 const mindmapMarkdown = ref('')
 const mindmapSvg = ref(null)
@@ -369,7 +430,10 @@ const chatInput = ref('')
 const chatLoading = ref(false)
 const chatContainer = ref(null)
 
-const renderedSummary = ref('')
+const uploadButtonClass = 'rounded-lg bg-primary px-4 py-2 font-medium text-white hover:bg-primary-dark focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-50'
+const transcriptionInput = ref(null)
+const visualInput = ref(null)
+const transcriptionFilename = ref('')
 
 // 思维导图全屏状态
 const isFullscreen = ref(false)
@@ -383,18 +447,8 @@ const subtitleFormats = [
   { key: 'txt', label: '纯文本', ext: 'txt' },
 ]
 
-// 配置 marked
-marked.setOptions({
-  breaks: true,
-  gfm: true,
-})
-
 watch(loading, (val) => {
   emit('loading-change', val)
-})
-
-watch(summaryText, (val) => {
-  renderedSummary.value = renderMarkdown(val)
 })
 
 watch(mindmapMarkdown, async (val) => {
@@ -403,11 +457,6 @@ watch(mindmapMarkdown, async (val) => {
     renderMindmap(val)
   }
 })
-
-function renderMarkdown(text) {
-  if (!text) return ''
-  return marked.parse(text)
-}
 
 function renderMindmap(md) {
   if (!mindmapSvg.value) return
@@ -714,8 +763,8 @@ function uploadForTranscription(event) {
   const file = event.target.files[0]
   event.target.value = ''
   if (!file) return
-  if (file.size > 64 * 1024 * 1024) {
-    alert('文件不得超过 64 MiB')
+  if (!file.size || file.size > 64 * 1024 * 1024) {
+    summaryTaskMessage.value = '请选择不超过 64 MiB 的非空音频或视频文件'
     return
   }
   startSummarize(file)
@@ -733,6 +782,7 @@ async function startSummarize(file, retry = false) {
   mindmapMarkdown.value = ''
   quotaInfo.value = null
   if (!file) canTranscribe.value = false
+  transcriptionFilename.value = file?.name || ''
   loadingMessage.value = file ? '正在上传并在本机转录语音…' : '正在提取视频字幕...'
 
   try {
@@ -876,6 +926,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   summaryScope.abort()
+  visualScope.abort()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
   document.removeEventListener('click', handleClickOutside)
@@ -988,41 +1039,6 @@ onBeforeUnmount(() => {
 }
 .summary-prose :deep(a:hover) {
   text-decoration: underline;
-}
-
-/* AI 问答 Markdown 排版（更紧凑） */
-.chat-prose :deep(p) {
-  margin-bottom: 0.5rem;
-  line-height: 1.7;
-}
-.chat-prose :deep(p:last-child) {
-  margin-bottom: 0;
-}
-.chat-prose :deep(ul), .chat-prose :deep(ol) {
-  margin-bottom: 0.5rem;
-  padding-left: 1.25rem;
-}
-.chat-prose :deep(li) {
-  margin-bottom: 0.2rem;
-  line-height: 1.7;
-}
-.chat-prose :deep(li::marker) {
-  color: var(--color-primary);
-}
-.chat-prose :deep(code) {
-  background: rgba(0,0,0,0.06);
-  padding: 0.1rem 0.35rem;
-  border-radius: 3px;
-  font-size: 0.85em;
-}
-.chat-prose :deep(blockquote) {
-  border-left: 2px solid var(--color-primary);
-  padding-left: 0.75rem;
-  color: var(--color-text-secondary);
-  margin: 0.5rem 0;
-}
-.chat-prose :deep(strong) {
-  font-weight: 600;
 }
 
 /* 思维导图：确保 markmap 的 foreignObject 文字正常显示 */

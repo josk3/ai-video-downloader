@@ -115,3 +115,15 @@ export async function summarizeUpload(file, callbacks = {}) {
   }
   await handleSSEStream(response, callbacks)
 }
+
+export async function analyzeVideoVisual(file, signal) {
+  const response = await fetch('/api/video-visual', {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
+    body: file,
+    signal,
+  })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.detail || `请求失败: ${response.status}`)
+  return data
+}
